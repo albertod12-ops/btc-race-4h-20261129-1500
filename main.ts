@@ -1,5 +1,48 @@
-// BTC scalp race on 1-minute bars — v6: Slow Macro-Regime Core +
-// Dual-Mode Quota Engine.
+// BTC scalp race on 1-minute bars — v7: v6 champion + Deploy Guard (A1)
+// + Staged End-of-Window Wind-Down (C).
+//
+// v7 builds on v6 (dev +$12.87, OOS +$9.86, DD 0.79% — grade-local resmi
+// 2x, submission v3 tetap live). v6's two measured weaknesses were:
+// (a) the synthetic chop window (-$13.40, sine artifact — the bot kept
+// deploying the full core into the first up-swing), and (b) the forced
+// flatten at bar 240: one 930 USDC sell costs ~15 bps of impact (~$1.40)
+// where staged slices cost ~2 bps/bar. v7 fixes both WITHOUT touching
+// any of v6's six calibrated core parameters or ENTRY_ER 0.25:
+//
+//   A1 Deploy Guard (transient): while the staged core deploy is still
+//     in progress, skip a deploy slice on any bar where mom20 < -5 bps
+//     (momentum has flipped while deploying — do not buy the fall).
+//     The guard is TRANSIENT, not a latch: a later bar inside the deploy
+//     window may still deploy. Mirror: chop -$13.40 -> -$6.45, dev/OOS/
+//     rolling/bull/bear/dead byte-identical to v6; slice 5 rally costs
+//     -$0.18 of deploy delay, repaid by the wind-down below. The latch
+//     variant (permanent abort) was tested and REJECTED: slice 5 fell
+//     to +$12.27 and rolling mean to -$1.44.
+//   C Staged Wind-Down: in the final zone seq 232..239, if in State 1
+//     with a core open, sell the core in impact-capped slices (<= 2 bps/
+//     bar, same cap as the staged exit) instead of holding it into the
+//     forced flatten at bar 240. When flat inside the zone, treat it as
+//     an exit (State 0 + 20-bar cooldown). Mirror: slices 1/3/5 improve
+//     +$0.45/+$0.95/+$0.97, rolling mean -$1.42 -> -$1.10, worst -$5.71
+//     -> -$5.63, bull +$21.44 -> +$21.97, dev and OOS byte-identical
+//     (in the 1440-bar dev run the bot is in State 0 at bars 232..239,
+//     so the wind-down never fires there — no mid-run liquidation).
+//     The harness provides NO totalBars/end flag (BarsState has only
+//     seq/t/warmupBars/hello; Done arrives after trading), so the zone
+//     is keyed on seq 232..239 exactly like v6's clean end.
+//
+//   What v7 deliberately does NOT do (measured, not assumed):
+//     - No ATR volatility floor on core entry (tested B: 5/7/9 bps —
+//       REJECTED). The dead false entry's ATR (5.5 bps) is HIGHER than
+//       real entries: dev rally leg 1323 (4.79), dev seq 50 (4.49),
+//       bull early entry (3.4). No threshold separates them: floor 5
+//       blocks the 1323 leg (dev +$12.87 -> -$0.17, OOS +$9.86 ->
+//       -$1.91) while dead stays -$2.85; floor 7 blocks the bull entry
+//       entirely (bull +$21.44 -> -$1.27). Dead stays -$2.85 in v7 —
+//       the chop improvement above is the gate's alternative leg.
+//     - No deploy-abort latch, no scale-in, no ER change (see v6 header).
+//
+// v6 header (unchanged strategy, kept for the record):
 //
 // v6 builds on v5 (split 990 core + strict pacing, +$5.28 dev) and v3
 // (+$4.94, submitted). Both predecessors blind-deploy their core in the
@@ -106,6 +149,9 @@ const EXIT_CONFIRM_BARS = 1; // measured optimum (see header): 1 beats 2/3/5 on 
 const EXIT_MOM20_BPS = -25;
 const TRAIL_BPS = 145; // adaptive trailing stop: max(145 bps, 3.0 * ATR)
 const TRAIL_ATR_MULT = 3.0;
+const DEPLOY_ABORT_MOM20_BPS = -5; // v7 A1: skip a deploy slice while
+// mom20 is below this (momentum flipped mid-deploy — do not buy the
+// fall). Transient: later bars in the deploy window may still deploy.
 const COOLDOWN_BARS = 20;
 const DEPLOY_WINDOW_BARS = 20;
 const PACE_FROM_BAR = 20;
@@ -152,6 +198,7 @@ let cooldownUntil = -10000;
 let peakSinceEntry = 0; // high since entering State 1, for the trailing stop
 let deployUntil = -1;
 let exiting = false; // staged liquidity-split exit in progress
+let winding = false; // v7 C: staged end-of-window wind-down in progress
 let totalTrades = 0; // run-level filled-order counter (see header note in v5)
 let lastPacingSeq = -10000;
 let lastScalpSeq = -10000;
@@ -301,10 +348,27 @@ await runBars({
     // 0. CLEAN END — the 232..239 zone only (see header). In a 240-bar
     // race window seq never reaches 240, so this is exactly the spec:
     // stop new entries, close an open State-0 micro before bar 238,
-    // hold the core if in State 1. In a longer run (grade-local dev is
-    // one 1440-bar run) seq >= 240 resumes normal state management.
+    // and (v7 C) wind the State-1 core down in impact-capped slices
+    // instead of holding it into the forced flatten at bar 240. In a
+    // longer run (grade-local dev is one 1440-bar run) seq >= 240
+    // resumes normal state management.
     if (seq >= END_BAR && seq <= 239) {
       if (state === 0 && microOpen && qty > 0n) return closeMicro();
+      if (state === 1 && qty > 0n) {
+        winding = true;
+        const amt = capByImpact(posValue, CORE_CAP_BPS);
+        if (posValue - amt < BUY_SLICE) return sellQty(qty);
+        if (amt >= BUY_SLICE) return sellQty(qtyForNotional(amt, closePrice));
+        return sellQty(qty);
+      }
+      if (winding && state === 1 && qty === 0n) {
+        winding = false;
+        state = 0;
+        peakSinceEntry = 0;
+        deployUntil = -1;
+        cooldownUntil = seq + COOLDOWN_BARS;
+        return [];
+      }
       return [];
     }
 
@@ -397,12 +461,15 @@ await runBars({
     // 3. Liquidity-split core deploy (State 1, within the deploy window),
     // skipping only an extreme spike. Slices are impact-capped per bar,
     // so the full 930 USDC lands over ~7 bars at the frozen depth
-    // instead of one 15+ bps print.
+    // instead of one 15+ bps print. v7 A1: skip a slice on any bar where
+    // mom20 has flipped below -5 bps (do not buy the fall); the deploy
+    // may resume on a later bar inside the window.
     if (
       state === 1 &&
       seq <= deployUntil &&
       posValue < CORE_TARGET_USDC &&
-      !extremeSpike
+      !extremeSpike &&
+      mom20 >= DEPLOY_ABORT_MOM20_BPS
     ) {
       let amt = CORE_TARGET_USDC - posValue;
       if (amt > cash) amt = cash;
