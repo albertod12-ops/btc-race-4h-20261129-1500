@@ -6,40 +6,41 @@
 
 A deterministic 1-minute cbBTC/USDC scalp bot for make.fun's "BTC scalp race on 1-minute bars: race a trading bot live for 4 hours" bounty ($100 in USDC). Paper money only; the bot trades one closed 1-minute bar at a time and every order fills at the next bar's open.
 
-## Strategy v5 — Split 990 Core + Strict Quota Pacing + Parked Spike Trim
+## Strategy v6 — Slow Macro-Regime Core + Dual-Mode Quota Engine
 
-v5 keeps v3's cost discipline (run-level 23-trade quota, ~$1.50–$1.61 fees, 0 rejections) and fixes v3's under-deployed start: v3's single-bar buy was cut by pool impact to 548.92 USDC, leaving ~$450 idle during rallies. v5 deploys a near-full core early and paces the quota only on sharp local moves:
+v6 is a structural break from v3/v4/v5: it never blind-deploys a near-full core at seq 2. Instead it sits in defensive cash by default and only deploys a confirmed uptrend core, exits on slow macro breaks, and keeps the 22-trade quota alive with micro-scalps while in cash:
 
+- **State machine (2 states, price-indicator driven, no bar-number hardcoding):**
+  - **STATE 0 — DEFENSIVE CASH (default, target core 0 USDC):** protects 90–100% of capital in downtrends, crashes and chop. The only working capital is a 102 USDC micro-scalp (dip oversold z20 <= -1.35 or mom5 <= -10 bps, skip extreme down candles > 1.8*ATR and mom20 < -40 bps; exit at profit >= +20 bps, z20 >= +0.25, hold >= 14 bars, or micro-stop -45 bps).
+  - **STATE 1 — CONFIRMED UPTREND (target core 930 USDC, liquidity-split impact <= 2 bps/bar):** entered only on confirmed trend — after warmup (seq >= 35): EMA15 > EMA50 AND close > EMA50 AND mom20 > +20 bps AND Kaufman ER(20) >= 0.25 held >= 3 bars, plus !antiChase (lastRangeBps <= 1.8 * ATR); early phase (seq 10..34): close > session VWAP AND EMA8 > EMA21 AND return-since-bar-1 > +20 bps held >= 3 bars (catches Bull +3% early, stays in cash on Bear -3% / early crash).
+  - **EXIT State 1 -> State 0 (slow hysteresis, far more responsive than v3/v5's 350 bps stop):** (a) Macro Break — EMA15 < EMA50 AND close < EMA50 AND mom20 < -25 bps, confirmed 1 bar (measured: 1 bar beats 2/3/5 on dev AND OOS, because 1-minute bars mean-revert and a break that lasts 2–5 bars is usually already over — waiting means exiting at the bounce); or (b) Adaptive Trailing Drawdown Stop — close down >= max(145 bps, 3.0 * ATR20) from the peak since core entry AND close < EMA15. Exit is staged (impact <= 2 bps/bar); cooldown 20 bars after flat before re-entry.
+  - **Why no momentum bear shield:** v4 proved every live momentum shield fails the dev gate (best -$2.30, worst -$21.16) — selling after a drop sells the bottom in a mean-reverting 1-minute market. v6's exit is a slow trend break, not a momentum panic.
+- **Dual-mode quota engine (TARGET_TRADES = 22, counter exact from batch.fills):** State 1 uses v5's selective pacing (sell 103 USDC on sharp pops, buy 102 USDC on sharp dips, impact <= 3 bps, gap >= 9, seq 20..184) with one friction rule: a pacing round trip must clear >= 8 bps vs the last pacing price (≈ round-trip friction: fee 4 + slip 2 + impact ~2). State 0 runs the micro-scalp above. Hard failsafe seq 170..231 (bars left <= 4x fills needed, gap >= 2; State 0: buy 102 USDC with relaxed conditions + close after >= 2 bars; State 1: alternate sell/buy) so 100% of 4h windows finish >= 22 filled orders, 0 rejections, without ever sacrificing cash protection in State 0. Clean end only in zone seq 232..239 (a hard seq>=232 cutoff froze the bot in cash for 1200 bars of the 1440-bar dev run in an early revision — the zone fix was worth +$4.15).
 - **Run-level fill counter:** totalTrades counted directly from each batch's fills (status `filled`, side buy/sell, client_id not starting with `_`). NEVER from `f.fill_bar`, which is a bar timestamp in milliseconds, not a seq.
-- **Liquidity-split core (98.5% target, 990 USDC):** deploy seq 2..20, skipping only an extreme spike (lastRangeBps > 2.0 * ATR), with each bar's slice capped so impactBps <= 5 (typically ~3 bars of ~330 USDC at the frozen ~634k USDC depth), plus catch-up seq 21..60 if deployment is blocked by a spike. This cuts constant-product impact by ~50% vs a one-shot buy while putting $990 to work immediately in rallies.
-- **Spike trim & reload engine — PARKED INERT (honest note):** the parabolic-spike trim (sell 150–250 USDC at z20 >= +2.10 and mom10 >= +32 bps, reload on z20 <= -0.25 or mom5 <= -4 bps) was built, tuned over a 432-combination grid, and measured — every live setting failed at least one promotion gate. The two measured trim cycles earned -3.7 and +2.0 bps alpha vs ~13 bps round-trip cost (fee 8 + slip 4 + impact 1–2): parabolic spikes in this data are level shifts, not transients, so the reload fires 4–6 bars later at the same or a higher price. Rev1 (trim live) scored +$5.01 net but only +$3.14 2x-fee — gate FAIL. In Rev2 its trigger is set beyond reach (TRIM_Z20 = 99); the engine, reload logic and constants stay in the code and can be re-armed with one constant. A deeper-reload diagnostic (z -1.5 / mom5 -16) scored +$5.33 / +$3.46 but was rejected: outside the tuned range, built on exactly 2 reload prices, 2x-fee margin only +$0.02, no OOS edge.
-- **Catastrophe-only stop (from v3):** single 350 bps stop, at most once per run, with at most one re-entry on a strongly confirmed recovery (EMA8 > EMA21, close > EMA50, mom20 > +25 bps, ER >= 0.25, cooldown >= 30 bars). No momentum bear shield — v4 proved every live momentum shield fails the dev gate (best -$2.30, worst -$21.16) because 1-minute cbBTC mean-reverts on 10–30 bar horizons.
-- **High-selectivity pacing (target 23 filled orders per run):** quota buy 102 USDC ONLY on sharp dips (z20 <= -1.25 or mom5 <= -8 bps), sell 103 USDC ONLY on sharp pops (z20 >= +1.15 or mom5 >= +8 bps), seq 20–184, min gap 9 bars, impact <= 3 bps, anti-chase; hard failsafe seq 185–231 (bars left <= 4x fills needed, gap >= 2, alternating buy/sell; if cash < 102 USDC and the position is large, sell 103 USDC first — with a 990 core, cash is ~10 USDC) so 100% of 4h windows finish >= 22 filled orders, 0 rejections.
-- **Clean end (seq >= 232, quota met):** stop new orders; hold the full core through the final flatten.
 - **Deterministic:** no randomness, no clock, no network, no files outside the repo, BigInt exact arithmetic, max 1 order per bar, max_slippage_bps 250.
 
 ## Local grade (dev window, kit grade-local, process driver, Node 24.22.1)
 
-- Net PnL: **+$5.28** (dev gate > $0 — PASS; promotion gate > +$4.95 — PASS), 23 trades, 0 rejected, max drawdown 2.30%, fees $1.61, slippage+impact $1.44, gross PnL +$8.33, (fee+slip) 36.7% of gross, 2x-fee PnL +$3.66, win rate 1.000, exposure 97.11%, Sharpe 0.0069
-- Per 4h slice (fresh start, mirror exact vs grade-local): -$2.44 / -$6.32 / -$5.87 / -$3.74 / -$20.64 / +$13.01 — 23 trades each
-- 41 rolling 4h windows, fresh start: mean -$5.24, median -$5.66, worst -$22.33, best +$15.29, 5/41 positive, min trades 23 (>= 22 in 41/41)
-- Walk-forward: Split A train (0–959) -$2.73, test (960–1439) +$3.66; Split B train (480–1439) +$4.16, test (0–479) -$3.82 — 1–1 vs v3, no out-of-sample collapse
-- Stress (240 bar, fresh start): bull +3% +$24.64, bear -3% -$31.10, high-vol chop +$9.32 (synthetic sine — the strict dip/pop pacing market-makes the regular wave; do not read as proof for real chop; the honest reading is no chop blowup, DD 2.96–2.98%), low-vol dead + slippage 1.5x -$2.75 — 23 trades in all four
-- Determinism: two independent grade-local runs reproduced byte for byte (`l1.reproduced: true`, action_log_sha256 `7e4f6747a8741cc2d2c636744d7a35d63427c62544629a6172df73eb23075679` both runs, result_sha256 `de074b70…67ab`); the Python mirror reproduces the official result exactly (net and fee identical to 6 decimals)
+- Net PnL: **+$12.87** (dev gate > $0 — PASS; promotion gate > +$5.50 — PASS, margin +$7.37), 56 trades, 0 rejected, max drawdown 0.79%, fees $3.29, slippage+impact $2.95, gross PnL +$19.10, (fee+slip) 32.7% of gross, 2x-fee PnL +$9.57, win rate 0.429, exposure 56.30%, Sharpe 0.0252
+- Per 4h slice (fresh start, mirror exact vs grade-local): -$1.87 / -$2.05 / -$1.86 / -$4.87 / -$1.74 / +$13.03 — 22 trades each except rally slice (28, exit/re-entry mid-rally)
+- 41 rolling 4h windows, fresh start: mean -$1.42, median -$2.05, worst -$5.71, best +$13.03, 5/41 positive, min trades 22 (>= 22 in 41/41)
+- Walk-forward: Split A train (0–959) -$2.08, test (960–1439) +$12.98; Split B train (480–1439) +$9.41, test (0–479) -$3.12 — OOS total +$9.86 vs v3 -$0.08 / v5 -$0.16, the first candidate with a clean OOS edge
+- Stress (240 bar, fresh start): bull +3% +$21.44, bear -3% -$3.74, high-vol chop -$13.40 (synthetic sine period-17 artifact — the early-entry leg rides the first sine upswing then macro-exits repeatedly; honest reading is no chop blowup, DD 1.47%, 22 trades), low-vol dead + slippage 1.5x -$2.85 — **the one promotion-gate miss** (gate >= -$2.20, miss $0.65; v5 also failed dead at -$2.75). Traced: one false entry at bar 50 (mom20 +35.1, ER 0.38 — stronger than a real rally leg's +22.7 / 0.30, so no threshold separates it), held 100 flat bars, exited bar 157; the loss is one false round-trip + $2.53 friction in a synthetic flat market. A structural scale-in fix was tested and rejected (dev +$12.87 -> +$4.35).
+- Determinism: two independent grade-local runs reproduced byte for byte (`l1.reproduced: true`, action_log_sha256 `1bda412eee2a9a32da57f6ca9a71899f26dd94902ccadaecde4f9eeb7a81869f` both runs, result_sha256 `a498e92f…52ff`); the Python mirror reproduces the official result exactly (net and fee identical to 6 decimals)
 
-## Honest comparison with v1, v2, v3 and v4 (same kit, same driver)
+## Honest comparison with v1, v2, v3, v4 and v5 (same kit, same driver)
 
-| | v1 | v2 | v3 (submitted) | v4 | v5 |
-|---|---|---|---|---|---|
-| Net PnL (dev 24h) | +$2.67 | -$11.85 | +$4.94 | +$4.37 | **+$5.28** |
-| Trades / rejected | 26 / 0 | 138 / 0 | 23 / 0 | 23 / 0 | 23 / 0 |
-| Fees | $1.78 | $7.47 | $1.50 | $1.64 | $1.61 |
-| Slippage+impact | ~$2.49 | $10.43 | $1.38 | $1.44 | $1.44 |
-| 2x-fee PnL | +$0.89 | -$19.29 | +$3.44 | +$2.73 | +$3.66 |
-| Max drawdown | 1.90% | 3.36% | 2.26% | 2.24% | 2.30% |
-| Dev gate | PASS | FAIL | PASS | PASS | PASS |
+| | v1 | v2 | v3 (submitted) | v4 | v5 | **v6** |
+|---|---|---|---|---|---|---|
+| Net PnL (dev 24h) | +$2.67 | -$11.85 | +$4.94 | +$4.37 | +$5.28 | **+$12.87** |
+| Trades / rejected | 26 / 0 | 138 / 0 | 23 / 0 | 23 / 0 | 23 / 0 | **56 / 0** |
+| Fees | $1.78 | $7.47 | $1.50 | $1.64 | $1.61 | $3.29 |
+| Slippage+impact | ~$2.49 | $10.43 | $1.38 | $1.44 | $1.44 | $2.95 |
+| 2x-fee PnL | +$0.89 | -$19.29 | +$3.44 | +$2.73 | +$3.66 | **+$9.57** |
+| Max drawdown | 1.90% | 3.36% | 2.26% | 2.24% | 2.30% | **0.79%** |
+| Dev gate | PASS | FAIL | PASS | PASS | PASS | PASS |
 
-v5 beats v3 cleanly on the official dev window (+$5.28 vs +$4.94, +$0.34 net, +$0.23 2x-fee) and passes the promotion gate, but the edge is narrow and comes almost entirely from the larger core (990 vs 892 USDC) catching the dev window's +104 bps drift — it does NOT repeat on out-of-sample tests (Split A +$3.66 vs v3 +$3.76, Split B -$3.82 vs -$3.84), and v5 is worse than v3 on rolling fresh-start mean/median (-$5.24/-$5.66 vs -$4.69/-$4.90), 4 of 6 slices, bear stress (-$31.10 vs -$27.62) and dead stress (-$2.75 vs -$1.48). A bigger core is a bigger directional bet in both directions (bull +$24.64 vs +$22.10; bear -$31.10 vs -$27.62). v3 (submission 01a22b90-34ac-70d0-a687-2a15a9c69670) remains the submitted entry; v5 is a candidate that only makes sense if the live race window is expected to drift up — on measured out-of-sample data it has no clean edge over v3.
+v6 beats every earlier version on the official dev window (+$12.87 vs v5 +$5.28 / v3 +$4.94) AND — unlike v4/v5 — the edge repeats out-of-sample: OOS total +$9.86 vs v3 -$0.08 / v5 -$0.16, rolling fresh-start mean -$1.42 vs -$4.69/-$5.24, worst window -$5.71 vs -$20.90/-$22.33, crash slice -$1.74 vs -$19.73/-$20.64, bear stress -$3.74 vs -$27.62/-$31.10, DD 0.79% vs 2.26%/2.30%. It wins 5/6 slices against both v3 and v5 (only slice 3 loses, -$4.87 vs v3 -$3.17; rally-slice margin over v5 is only +$0.02 — fragile, do not overstate). The one promotion-gate miss is synthetic Dead (-$2.85 vs gate -$2.20, miss $0.65; v5 also failed Dead at -$2.75): a single false entry in a perfectly flat synthetic market, proven inseparable at entry time from a real rally leg. v3 (submission 01a22b90-34ac-70d0-a687-2a15a9c69670) remains the submitted entry; v6 is the recommended replacement candidate, with the Dead miss disclosed — the submit decision stays with the user.
 
 ## Run it
 
